@@ -5,6 +5,23 @@ import os
 from datetime import datetime
 from pydantic.utils import deep_update
 
+# JSON structure is:
+# Subject (each sub has their own file)
+#   -“Questions”
+#       -short question name
+#       -exact question text
+#       -question answers
+#           -chunk 1,2,3… answers
+#       -question explanations
+#           -chunk 1,2,3… explanations
+#   -“Chunks”
+#       -Chunk number
+#          -chunk date(s)
+#          -chunk text
+#   -Metadata 1,2,3...
+#       -upload date, original filepath, etc. 
+#       -Run parameters
+
 class BIDSOrganizer():
     
     def __init__(self, bids_root, data_dir, overwrite_questions=False,overwrite_preprocessed_files=True):
@@ -19,11 +36,22 @@ class BIDSOrganizer():
 
         self.env=self.load_env()
         self.master_list = self.load_master_list()
-        self.new_metadata = self.prep_new_metadata()
+        self.new_metadata = self.build_metadata_entry()
         self.create_bids_structure()
 
     @staticmethod
     def find_latest_filename(filename_list, number_getter, initial_name=False):
+        """
+        Takes a list of names and finds the name with the highest-number suffix.
+        
+        Parameters:
+        - filename_list (list): list of strings to choose from.
+        - number_getter (function): function which extracts the relevant number string from the names. 
+        - initial_name (str): if the default name does not include a number suffix, specify it here.
+
+        Returns:
+        - str: the string from filename_list with the highest-numbered suffix  
+        """
 
         if len(filename_list) == 1:
             return filename_list[0]
@@ -50,31 +78,37 @@ class BIDSOrganizer():
 
     @staticmethod
     def save_to_json(output_path,dict):
+        """
+        Saves the DataFrame to a CSV file.
+
+        Returns:
+        - None
+        """
 
         with open(output_path, 'w') as out_f:
             json.dump(dict, out_f, indent=4)
 
 
     def load_master_list(self):
+        """
+        Finds and loads the latest master list in the run directory
+        
+        Returns:
+        - DataFrame: master list in Pandas DataFrame form.
+        """
 
         lists = [file for file in os.listdir(self.data_dir) if 'master_list' in file]
-        # if lists==[]:
-        #     raise FileNotFoundError("No master_list CSV file found in the data directory.")
-        
-        # elif len(lists) == 1:
-        #     self.master_list_name =  lists[0]
-        
-        # else:
-        #     if 'master_list.csv' in lists:
-        #         lists.remove('master_list.csv') # can't be the default if there are other lists, and lack of number screws up next step
-        #     numbered={pd.to_numeric(name.split('_')[-1].replace('.csv', ''), errors='coerce'): name for name in lists}
-        #     max_list_file=numbered[max(numbered.keys())]
-        #     self.master_list_name = max_list_file
         self.master_list_name=self.find_latest_filename(lists, lambda x:x.split('_')[-1].replace('.csv', ''), initial_name='master_list.csv')
 
         return pd.read_csv(os.path.join(self.data_dir,self.master_list_name), dtype={'MRN': str})
 
-    def load_env(self):
+    def load_env(self):        
+        """Finds and loads the latest env file, which contains all saved run parameters. 
+        Removes the select_mrns entry, for PII reasons.
+
+        Returns:
+        - dict: environment dict with all run parameters except select_mrns
+        """
 
         env_list=[name for name in os.listdir(self.data_dir) if 'env' in name]
         if env_list==[]:
@@ -92,12 +126,17 @@ class BIDSOrganizer():
         return env
     
     def create_bids_structure(self):
-        # Create the BIDS directory structure
+        """
+        Creates any BIDS folders that don't already exist
+
+        Returns:
+        - None
+        """
         os.makedirs(self.bids_root, exist_ok=True)
         subject_dirs={}
 
         for subject in self.master_list['MRN'].unique():
-            # Should probably edit this to take preexisting folder names and not just the MRNS used by reviewpyper
+            # Should probably edit this to take preexisting folder names and not just the MRNs used by reviewpyper
             subject_dir = os.path.join(self.bids_root, f'sub-{subject}')
             subject_dirs[subject] = subject_dir
             # os.makedirs(subject_dir, exist_ok=True)
@@ -108,6 +147,7 @@ class BIDSOrganizer():
 
 
     def move_txt_files_to_bids(self):
+        """Moves the raw and preprocessed note files into the BIDS directories"""
 
         for mrn in self.master_list['MRN'].unique():
 
@@ -129,25 +169,35 @@ class BIDSOrganizer():
                     shutil.copy(source_file, dest)
 
 
-    # def move_chunks_to_bids(self):
-
-    #     if not os.path.exists(os.path.join(self.data_dir, 'json_chunks')):
-    #         print(f"No '_chunks' directory found in {self.data_dir}.")
-    #         return
+    def build_question_entry(self, subject_dict, question_dict, run_suffix=''):
+        """
+        Retrieves the question and answer data and reformats to fit our json structure.
         
-    #     all_chunks = os.listdir(os.path.join(self.data_dir, 'json_chunks'))
-    #     for chunk in all_chunks:
+        Parameters:
+        -subject_dict (dict): Subject's entry in the extraction json, with all their question answers
+        -question_dict (dict): dictionary of question names and question text
+
+        Returns:
+        - dict: dict containing the subject's question and answer information, formatted to be the "question" entry in the final json
+        """
+
+        q_entry={q_name:{'question_text'+run_suffix:q_text} for q_name, q_text in question_dict.items()}
+
+        for q_name, q_data in q_entry.items():
+
+            full_q_text=q_data['question_text'+run_suffix]
+            q_entry[q_name]['answers'+run_suffix]=subject_dict[full_q_text]
+            q_entry[q_name]['explanations'+run_suffix]=subject_dict.get(f"EXPLANATION: {full_q_text}", '')
+
+        return q_entry
+
+    def build_chunks_entry(self, mrn, run_suffix=''):
+        """
+        Retrieves the chunks for a subject from chunks_dir and reformats them to fit our json structure.
         
-    #         chunk_mrn=chunk.split('_')[0]
-
-    #         if chunk_mrn in self.master_list['MRN'].values:
-    #             dest=os.path.join(self.bids_folders[chunk_mrn], chunk)
-    #             shutil.copy(os.path.join(self.data_dir, 'json_chunks', chunk), dest)
-    #         else:
-    #             print(f"Chunk {chunk} does not correspond to any MRN in the master list.")
-
-
-    def get_subject_chunks(self, mrn, run_suffix=''):
+        Returns:
+        - dict: dict containing the subject's chunks and their metadata, formatted to be the "chunks" entry in the final json
+        """
 
         if self.chunks_dir is False:
             return {}
@@ -165,26 +215,46 @@ class BIDSOrganizer():
         for chunk_name, chunk_data in chunks_dict.items():
             renamed_dict[chunk_name]['text'+run_suffix]=chunk_data['text']
             renamed_dict[chunk_name]['metadata'+run_suffix]=chunk_data['metadata']
+
         return renamed_dict 
 
-
-    def build_json_structure(self, mrn, subject_dict, question_dict, run_suffix=''):
+    def build_metadata_entry(self,):
+        """
+        Retrieves run metadata and formats it.
         
-        new_dict={}
-        new_dict['questions']={q_name:{'question_text'+run_suffix:q_text} for q_name, q_text in question_dict.items()}
+        Returns:
+        - dict: dict containing the run metadata, which is the same for every subject, formatted to be the "chunks" entry in the final jsons
+        """
+        new_metadata={}
+        new_metadata['date_uploaded']=datetime.now().strftime('%Y/%M/%D %H:%M:%S')
+        new_metadata['original_directory']=self.data_dir
+        new_metadata['run_env'] = self.env
 
-        for q_name, q_data in new_dict['questions'].items():
+        return new_metadata
 
-            full_q_text=q_data['question_text'+run_suffix]
-            new_dict['questions'][q_name]['answers'+run_suffix]=subject_dict[full_q_text]
-            new_dict['questions'][q_name]['explanations'+run_suffix]=subject_dict.get(f"EXPLANATION: {full_q_text}", '')
 
-        new_dict['chunks']=self.get_subject_chunks(mrn, run_suffix)
-        new_dict['metadata'+run_suffix]=subject_dict['metadata']
+    def build_subject_json(self, mrn, subject_dict, question_dict, run_suffix=''):
+        """
+        Combines all of a subject's data from a single run and puts it in the desired output format.
+
+        Parameters:
+        -subject_dict (dict): Subject's entry in the extraction json, with all their question answers
+        -question_dict (dict): dictionary of question names and question text
+
+        Returns:
+        - dict: dict containing the all subject's formatted data for this run.
+        """
+        
+        new_dict={'questions' : self.build_question_entry(subject_dict, question_dict, run_suffix=run_suffix),
+                  'chunks' : self.build_chunks_entry(mrn, run_suffix),
+                  'metadata'+run_suffix : self.new_metadata # original metadata is just chunk dates, which have been moved to the 'chunks' header, so not needed. Overwrite.
+                  }
+        
         return new_dict
 
 
-    def merge_json(self, old_json_path, new_data,):
+    def update_subject_json_in_bids(self, old_json_path, new_data,):
+        """Either saves the subject's json to their BIDS directory, or updates the json with data from this run if the json already exists."""
 
         if os.path.isfile(old_json_path):
             
@@ -196,17 +266,17 @@ class BIDSOrganizer():
         else:
             self.save_to_json(old_json_path,new_data)
 
-            
-    def prep_new_metadata(self,):
-        new_metadata={}
-        new_metadata['date_uploaded']=datetime.now().strftime('%Y/%M/%D %H:%M:%S')
-        new_metadata['original_directory']=self.data_dir
-        new_metadata['run_env'] = self.env
 
-        return new_metadata
+    def update_all_bids_jsons(self, json_file_path):
+        """
+        Adds all json data from a single ReviewPyper run to subject's json files in BIDS folders
+        
+        Parameters:
+        - json_file_path (str): path to the reviewpyper extraction output json for this run.
 
-
-    def update_bids_jsons(self, json_file_path):
+        Returns:
+        - None
+        """
 
         extraction_json = self.read_json(json_file_path)
         # json_name = os.path.basename(json_file_path)
@@ -232,15 +302,23 @@ class BIDSOrganizer():
     
             question_dict={q_name:q_text for q_text, q_name in self.env["extraction_questions"].items()}
 
-            # original metadata is just chunk dates, which have been moved to the 'chunks' header, so not needed. Overwrite.
-            data['metadata']=self.new_metadata 
 
-            rebuilt_data=self.build_json_structure(mrn, data, question_dict, run_suffix=f'_{run_number:03}')
+            rebuilt_data=self.build_subject_json(mrn, data, question_dict, run_suffix=f'_{run_number:03}')
 
-            self.merge_json(output_file_path,rebuilt_data)
+            self.update_subject_json_in_bids(output_file_path,rebuilt_data)
 
 
     def organize(self, json_file_path=None):
+        """
+        Adds all data from a single ReviewPyper run to BIDS folders
+        
+        Parameters:
+        - json_file_path (str): path to the reviewpyper extraction output json for this run.
+        If not specified, this method assumes it is in the default location: {self.data_dir}/json_evaluated/'emr_strict_extraction_evaluations_mapped_{some_number}.json'
+
+        Returns:
+        - None
+        """
 
         if json_file_path is None:
             json_names=[name for name in os.listdir(os.path.join(self.data_dir, 'json_evaluated')) if 'mapped.json' in name]
@@ -254,10 +332,8 @@ class BIDSOrganizer():
             # json_file_path=os.path.join(self.data_dir, 'json_evaluated/emr_strict_extraction_evaluations_mapped.json')
             # json_file_path=os.path.join(self.data_dir, 'json_evaluated/emr_strict_extraction_evaluations_mapped.json')
                         
-        print(json_file_path)
         self.move_txt_files_to_bids()
-        # self.move_chunks_to_bids()
-        self.update_bids_jsons(json_file_path)
+        self.update_all_bids_jsons(json_file_path)
         self.master_list.to_csv(os.path.join(self.bids_root, self.master_list_name), index=False)
 
         print('Moved all files to BIDS directories at '+self.bids_root)
