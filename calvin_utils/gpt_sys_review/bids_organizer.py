@@ -9,11 +9,11 @@ from pydantic.utils import deep_update
 # Subject (each sub has their own file)
 #   -“Questions”
 #       -short question name
-#       -exact question text
-#       -question answers
-#           -chunk 1,2,3… answers
-#       -question explanations
-#           -chunk 1,2,3… explanations
+    #       -exact question text
+    #       -question answers
+    #           -chunk 1,2,3… answers
+    #       -question explanations
+    #           -chunk 1,2,3… explanations
 #   -“Chunks”
 #       -Chunk number
 #          -chunk date(s)
@@ -24,18 +24,22 @@ from pydantic.utils import deep_update
 
 class BIDSOrganizer():
     
-    def __init__(self, bids_root, data_dir, overwrite_questions=False,overwrite_preprocessed_files=True):
+    def __init__(self, bids_root, data_dir, 
+                 master_list_path=None,
+                 overwrite_questions=False,overwrite_preprocessed_files=True,
+                 chunks_have_dates=True):
         self.bids_root = bids_root
         self.data_dir = data_dir
         self.overwrite_questions = overwrite_questions
         self.overwrite_preprocessed_files = overwrite_preprocessed_files
+        self.chunks_have_dates=chunks_have_dates
         self.chunks_dir=os.path.join(self.data_dir, 'json_chunks')
         if not os.path.exists(self.chunks_dir):
             print(f"No 'json_chunks' folder found in {self.data_dir}. Not including chunks in BIDS database")
             self.chunks_dir=False
 
         self.env=self.load_env()
-        self.master_list = self.load_master_list()
+        self.master_list = self.load_master_list(master_list_path)
         self.new_metadata = self.build_metadata_entry()
         self.create_bids_structure()
 
@@ -89,18 +93,22 @@ class BIDSOrganizer():
             json.dump(dict, out_f, indent=4)
 
 
-    def load_master_list(self):
+    def load_master_list(self, master_list_path=None):
         """
         Finds and loads the latest master list in the run directory
         
         Returns:
         - DataFrame: master list in Pandas DataFrame form.
         """
+        if master_list_path is not None:
+            self.master_list_name=os.path.basename(master_list_path)
+            # return pd.read_csv(master_list_path, dtype={'MRN': str})
+        else:
+            lists = [file for file in os.listdir(self.data_dir) if ('master_list' in file and '.csv' in file) ]
+            self.master_list_name=self.find_latest_filename(lists, lambda x:x.split('_')[-1].replace('.csv', ''), initial_name='master_list.csv')
+            master_list_path=os.path.join(self.data_dir,self.master_list_name)
 
-        lists = [file for file in os.listdir(self.data_dir) if 'master_list' in file]
-        self.master_list_name=self.find_latest_filename(lists, lambda x:x.split('_')[-1].replace('.csv', ''), initial_name='master_list.csv')
-
-        return pd.read_csv(os.path.join(self.data_dir,self.master_list_name), dtype={'MRN': str})
+        return pd.read_csv(master_list_path, dtype={'MRN': str})
 
     def load_env(self):        
         """Finds and loads the latest env file, which contains all saved run parameters. 
@@ -160,9 +168,25 @@ class BIDSOrganizer():
             for name, source_file in to_move.items():
 
                 dest=os.path.join(self.bids_folders[mrn], f"{mrn}_{name}.txt")
-                
+             
                 if not os.path.exists(source_file):
-                    print(f"File {source_file} does not exist for subject {mrn}.")
+                    
+                    orig_source_file=source_file
+                    exists=False
+                    
+                    for i in range(3): # try adding up to 3 leading zeroes
+                        basename=os.path.basename(source_file)
+                        source_file=source_file.replace(basename,'0'+basename)
+                        # print(f"File {orig_source_file} does not exist for subject {mrn}. Trying {source_file}")
+                        if os.path.exists(source_file):
+                            exists=True
+                            break
+                    
+                    if exists:
+                        shutil.copy(source_file, dest)
+                    else:
+                        print(f"File {orig_source_file} does not exist for subject {mrn}.")
+                
                 elif not self.overwrite_preprocessed_files and os.path.exists(dest):
                     continue
                 else:
@@ -213,8 +237,11 @@ class BIDSOrganizer():
         renamed_dict={chunk_name:{} for chunk_name in chunks_dict.keys()}
 
         for chunk_name, chunk_data in chunks_dict.items():
-            renamed_dict[chunk_name]['text'+run_suffix]=chunk_data['text']
-            renamed_dict[chunk_name]['metadata'+run_suffix]=chunk_data['metadata']
+            if self.chunks_have_dates:
+                renamed_dict[chunk_name]['text'+run_suffix]=chunk_data['text']
+                renamed_dict[chunk_name]['metadata'+run_suffix]=chunk_data['metadata']
+            else:
+                renamed_dict[chunk_name]['text'+run_suffix]=chunk_data
 
         return renamed_dict 
 
@@ -267,7 +294,7 @@ class BIDSOrganizer():
             self.save_to_json(old_json_path,new_data)
 
 
-    def update_all_bids_jsons(self, json_file_path):
+    def update_all_bids_jsons(self, json_file_path,question_dict=None):
         """
         Adds all json data from a single ReviewPyper run to subject's json files in BIDS folders
         
@@ -299,16 +326,16 @@ class BIDSOrganizer():
                 
             else: 
                 run_number=1
-    
-            question_dict={q_name:q_text for q_text, q_name in self.env["extraction_questions"].items()}
 
+            if question_dict is None:
+                question_dict={q_name:q_text for q_text, q_name in self.env["extraction_questions"].items()}
 
             rebuilt_data=self.build_subject_json(mrn, data, question_dict, run_suffix=f'_{run_number:03}')
 
             self.update_subject_json_in_bids(output_file_path,rebuilt_data)
 
 
-    def organize(self, json_file_path=None):
+    def organize(self, json_file_path=None,question_dict=None,):
         """
         Adds all data from a single ReviewPyper run to BIDS folders
         
@@ -319,7 +346,8 @@ class BIDSOrganizer():
         Returns:
         - None
         """
-
+        if self.env is None and question_dict is None:
+            raise FileNotFoundError('No env found. Please provide a question dictionary.')
         if json_file_path is None:
             json_names=[name for name in os.listdir(os.path.join(self.data_dir, 'json_evaluated')) if 'mapped.json' in name]
             json_file_path=os.path.join(self.data_dir,
@@ -333,7 +361,7 @@ class BIDSOrganizer():
             # json_file_path=os.path.join(self.data_dir, 'json_evaluated/emr_strict_extraction_evaluations_mapped.json')
                         
         self.move_txt_files_to_bids()
-        self.update_all_bids_jsons(json_file_path)
+        self.update_all_bids_jsons(json_file_path,question_dict=question_dict)
         self.master_list.to_csv(os.path.join(self.bids_root, self.master_list_name), index=False)
 
         print('Moved all files to BIDS directories at '+self.bids_root)
